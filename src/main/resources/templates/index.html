@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Zephon Mass Mailer</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <meta name="csrf-token" th:content="${_csrf.token}">
+    <link rel="stylesheet" th:href="@{/styles.css}">
+    <script th:src="@{/app.js}" defer></script>
+</head>
+<body>
+<header class="zephon-bar">
+    <strong>Zephon Mass Mailer</strong>
+    <span th:text="${login}"></span>
+    <form th:action="@{/logout}" method="post"><button type="submit">Sign out</button></form>
+</header>
+
+<div class="mm-workspace">
+    <aside class="mm-sidebar">
+        <a class="brand" href="#dashboard">Campaign Console</a>
+        <nav aria-label="Campaign navigation">
+            <a href="#dashboard" id="nav-dashboard">Dashboard</a>
+            <a href="#new" id="nav-new" th:if="${canEdit == null or canEdit}">New campaign</a>
+        </nav>
+    </aside>
+
+    <main class="mm-main">
+        <p id="notice" role="status" hidden></p>
+
+        <section id="dashboard">
+            <header class="page-heading">
+                <div>
+                    <h1>Campaign dashboard</h1>
+                    <p class="hint" id="delivery-mode-banner"></p>
+                </div>
+                <div class="actions">
+                    <button type="button" class="button" id="refresh-dashboard-button">Refresh</button>
+                    <a href="#new" class="button primary" id="new-campaign-cta" th:if="${canEdit == null or canEdit}">New campaign</a>
+                </div>
+            </header>
+
+            <div class="metrics" aria-label="Campaign totals">
+                <div class="metric"><span>Campaigns</span><strong id="campaign-total">–</strong></div>
+                <div class="metric"><span>Recipients in queue</span><strong id="queued-total">–</strong></div>
+                <div class="metric"><span>Accepted by SMTP</span><strong id="accepted-total">–</strong></div>
+                <div class="metric"><span>Need review</span><strong id="review-total">–</strong></div>
+            </div>
+
+            <div class="overview">
+                <section class="panel">
+                    <header class="panel-heading"><h2>Campaigns</h2></header>
+                    <div id="campaigns-list"></div>
+                </section>
+
+                <section class="panel limits">
+                    <header class="panel-heading"><h2>Global activity &amp; delivery settings</h2></header>
+                    <div class="limit">
+                        <label for="hour-meter">Total sent last hour <span id="hour-count"></span></label>
+                        <progress id="hour-meter" value="0"></progress>
+                    </div>
+                    <div class="limit">
+                        <label for="day-meter">Total sent last 24 hours <span id="day-count"></span></label>
+                        <progress id="day-meter" value="0"></progress>
+                    </div>
+                    <p class="hint" id="next-attempt"></p>
+                    <dl class="delivery-config-summary" id="delivery-config-summary"></dl>
+                </section>
+            </div>
+        </section>
+
+        <section id="compose" hidden>
+            <header class="page-heading">
+                <h1>New campaign</h1>
+                <a href="#dashboard">Back to dashboard</a>
+            </header>
+            <form class="panel editor" id="campaign-form" enctype="multipart/form-data">
+                <div class="fields">
+                    <label>Campaign name<input type="text" name="title" maxlength="160" required placeholder="December Zephon notice"></label>
+                    <label>Email subject<input type="text" name="subject" maxlength="250" required></label>
+                </div>
+                <div class="fields">
+                    <label>Max emails per hour<input type="number" name="maxPerHour" id="compose-max-hour" min="1" max="1000000" value="600" required></label>
+                    <label>Max emails per 24 hours<input type="number" name="maxPerDay" id="compose-max-day" min="1" max="10000000" value="100" required></label>
+                </div>
+                <label>Recipient CSV<input type="file" name="recipients" accept=".csv,text/csv" required aria-describedby="csv-hint"></label>
+                <p class="hint" id="csv-hint">Use an <code>email</code> column. Duplicate addresses are combined.</p>
+                <label>Load an HTML file<input type="file" id="html-upload" accept=".html,.htm,.txt,text/html,text/plain"></label>
+                <label>HTML message<textarea name="html" id="html-input" rows="12" maxlength="2000000" spellcheck="false" required></textarea></label>
+                <div class="actions">
+                    <button class="button" type="button" id="preview-button">Preview HTML</button>
+                    <button class="button primary" type="submit">Save draft</button>
+                </div>
+                <div class="test-email-bar">
+                    <label for="compose-test-to">Send a test email before saving</label>
+                    <div class="test-email-row">
+                        <input type="email" id="compose-test-to" placeholder="you@example.test" maxlength="320">
+                        <button class="button" type="button" id="compose-test-button">Send test email</button>
+                    </div>
+                </div>
+                <iframe id="compose-preview" title="Draft HTML preview" sandbox hidden></iframe>
+            </form>
+        </section>
+
+        <section id="campaign" hidden>
+            <header class="page-heading">
+                <div>
+                    <a href="#dashboard">All campaigns</a>
+                    <h1 id="detail-title"></h1>
+                    <p class="hint" id="detail-subject"></p>
+                    <p class="hint" id="detail-audit"></p>
+                </div>
+                <div class="actions">
+                    <button type="button" class="button" id="refresh-detail-button">Refresh</button>
+                    <button type="button" class="button" id="edit-campaign-button" hidden>Edit campaign</button>
+                    <button type="button" class="button danger-outline" id="delete-campaign-button" hidden>Delete campaign</button>
+                    <span class="badge" id="detail-status"></span>
+                </div>
+            </header>
+            <div class="overview detail-layout">
+                <section class="panel">
+                    <header class="panel-heading"><h2>Recipient summary</h2><span class="hint" id="detail-counts"></span></header>
+                    <div class="summary-progress">
+                        <progress id="detail-progress" value="0" max="1"></progress>
+                    </div>
+                    <div class="status-grid">
+                        <div class="status-box"><span>Total imported</span><strong id="count-total">0</strong></div>
+                        <div class="status-box"><span>Pending</span><strong id="count-pending">0</strong></div>
+                        <div class="status-box"><span>Sending</span><strong id="count-sending">0</strong></div>
+                        <div class="status-box"><span>Accepted by SMTP</span><strong id="count-accepted">0</strong></div>
+                        <div class="status-box"><span>Needs review</span><strong id="count-review">0</strong></div>
+                        <div class="status-box"><span>Skipped</span><strong id="count-skipped">0</strong></div>
+                    </div>
+                    <div id="review-recipients-panel" hidden>
+                        <header class="panel-heading sub-heading">
+                            <h2>Recipients needing review</h2>
+                            <span class="hint" id="review-preview-hint"></span>
+                        </header>
+                        <div class="table-scroll" id="review-recipients-list"></div>
+                    </div>
+                </section>
+                <section class="panel controls">
+                    <header class="panel-heading"><h2>Delivery &amp; throttling</h2></header>
+                    <div class="campaign-throttle-meters">
+                        <div class="limit compact">
+                            <label for="detail-hour-meter">Campaign last hour <span id="detail-hour-count"></span></label>
+                            <progress id="detail-hour-meter" value="0"></progress>
+                        </div>
+                        <div class="limit compact">
+                            <label for="detail-day-meter">Campaign last 24 hours <span id="detail-day-count"></span></label>
+                            <progress id="detail-day-meter" value="0"></progress>
+                        </div>
+                        <p class="hint" id="detail-next-attempt"></p>
+                    </div>
+                    <p class="hint" id="delivery-state"></p>
+                    <div id="delivery-options" class="delivery-options" hidden>
+                        <div class="delivery-block">
+                            <button class="button warning-primary" type="button" id="start-now-button">Start Now</button>
+                            <p class="hint">Begins sending pending emails immediately under configured rate limits.</p>
+                        </div>
+                        <div class="delivery-divider"><span>or schedule for later</span></div>
+                        <form id="schedule-form">
+                            <label>Send date &amp; time <span class="hint">Local time</span>
+                                <input type="datetime-local" id="schedule-at" required>
+                            </label>
+                            <button class="button primary" type="submit" id="schedule-button">Schedule campaign</button>
+                        </form>
+                    </div>
+                    <button class="button" type="button" id="pause-button" hidden>Pause campaign</button>
+                    <div id="review-actions" hidden>
+                        <p>Check Zephon application logs before retrying. The SMTP relay may have accepted an attempt even if confirmation was interrupted.</p>
+                        <div class="actions">
+                            <button class="button" type="button" id="retry-button">Mark for retry</button>
+                            <button class="button" type="button" id="skip-button">Skip reviewed</button>
+                        </div>
+                    </div>
+                    <form id="detail-test-form" class="test-email-box" hidden>
+                        <div class="delivery-divider"><span>send test email</span></div>
+                        <label>Test recipient <span class="hint">Sends <code>[TEST]</code> copy without affecting queue</span>
+                            <input type="email" id="detail-test-to" placeholder="you@example.test" maxlength="320" required>
+                        </label>
+                        <button class="button" type="submit" id="detail-test-button">Send test email</button>
+                    </form>
+                </section>
+            </div>
+            <section class="panel edit-panel" id="edit-campaign-panel" hidden>
+                <header class="panel-heading">
+                    <h2>Edit campaign &amp; throttling</h2>
+                    <span class="hint">Applies immediately to pending recipients</span>
+                </header>
+                <form class="editor" id="edit-campaign-form">
+                    <div class="fields">
+                        <label>Campaign name<input type="text" id="edit-title" maxlength="160" required></label>
+                        <label>Email subject<input type="text" id="edit-subject" maxlength="250" required></label>
+                    </div>
+                    <div class="fields">
+                        <label>Max emails per hour<input type="number" id="edit-max-hour" min="1" max="1000000" required></label>
+                        <label>Max emails per 24 hours<input type="number" id="edit-max-day" min="1" max="10000000" required></label>
+                    </div>
+                    <label>Load replacement HTML file <span class="hint">Optional</span>
+                        <input type="file" id="edit-html-upload" accept=".html,.htm,.txt,text/html,text/plain">
+                    </label>
+                    <label>HTML message<textarea id="edit-html" rows="12" maxlength="2000000" spellcheck="false" required></textarea></label>
+                    <div class="actions">
+                        <button class="button" type="button" id="edit-preview-button">Preview HTML</button>
+                        <button class="button primary" type="submit" id="edit-save-button">Save changes</button>
+                        <button class="button" type="button" id="edit-cancel-button">Cancel</button>
+                    </div>
+                    <iframe id="edit-preview" title="Edited HTML preview" sandbox hidden></iframe>
+                </form>
+            </section>
+            <details class="panel message-preview">
+                <summary>HTML message preview</summary>
+                <iframe id="detail-preview" title="Campaign HTML preview" sandbox></iframe>
+            </details>
+        </section>
+    </main>
+
+    <div id="start-now-modal" class="mm-modal-backdrop" hidden>
+        <div class="mm-modal" role="alertdialog" aria-modal="true" aria-labelledby="start-now-title" aria-describedby="start-now-desc">
+            <header class="mm-modal-header warning">
+                <h2 id="start-now-title">Warning: Start Immediate Email Delivery?</h2>
+            </header>
+            <div class="mm-modal-body" id="start-now-desc">
+                <p id="start-now-summary"></p>
+                <p class="mm-modal-note" id="start-now-target"></p>
+            </div>
+            <footer class="mm-modal-footer">
+                <button type="button" class="button" id="start-now-cancel">Cancel</button>
+                <button type="button" class="button warning-primary" id="start-now-confirm">Start Sending Now</button>
+            </footer>
+        </div>
+    </div>
+
+    <div id="delete-campaign-modal" class="mm-modal-backdrop" hidden>
+        <div class="mm-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-modal-title" aria-describedby="delete-modal-desc">
+            <header class="mm-modal-header danger">
+                <h2 id="delete-modal-title">Delete Campaign?</h2>
+            </header>
+            <div class="mm-modal-body" id="delete-modal-desc">
+                <p id="delete-modal-summary"></p>
+                <p class="mm-modal-note">This permanently removes the campaign and all imported recipient records.</p>
+            </div>
+            <footer class="mm-modal-footer">
+                <button type="button" class="button" id="delete-modal-cancel">Cancel</button>
+                <button type="button" class="button danger-solid" id="delete-modal-confirm">Delete Campaign</button>
+            </footer>
+        </div>
+    </div>
+</div>
+
+<dialog id="session-warning">
+    <h2>Session expiring</h2><p>Stay signed in to continue editing your campaign.</p>
+    <button type="button" id="stay-signed-in">Stay signed in</button>
+</dialog>
+</body>
+</html>
+

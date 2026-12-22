@@ -1,0 +1,10 @@
+/target/
+
+/data/
+/build-check.log
+/docs/legacy/
+*.log
+*.eml
+*.jks
+*.p12
+.env
