@@ -16,7 +16,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 /**
- * Multi-Tomcat cluster-safe worker lease backed by {@code AMPS_MM_INSTANCE}.
+ * Multi-Tomcat cluster-safe worker lease backed by {@code ZMM_MM_INSTANCE}.
  * <p>
  * Unlike the original {@code OracleQueueLock} (which held a pooled JDBC connection open for the
  * lifetime of the JVM and caused {@code ORA-00054} startup failures on a second Tomcat node),
@@ -69,7 +69,7 @@ class OracleWorkerLease {
             int updated = attemptUpdate(now, until);
             if (updated == 0) {
                 Integer rowCount = jdbc.queryForObject(
-                        "SELECT COUNT(*) FROM amps_mm_instance WHERE id = 1", Integer.class);
+                        "SELECT COUNT(*) FROM zmm_mm_instance WHERE id = 1", Integer.class);
                 if (rowCount != null && rowCount == 0) {
                     schemaInitializer.ensureSeedRow();
                     updated = attemptUpdate(now, until);
@@ -100,7 +100,7 @@ class OracleWorkerLease {
 
     private int attemptUpdate(long now, long until) {
         return jdbc.update("""
-                UPDATE amps_mm_instance
+                UPDATE zmm_mm_instance
                    SET owner_node = ?, lease_until = ?, updated_at = ?
                  WHERE id = 1
                    AND (owner_node IS NULL OR owner_node = ? OR lease_until <= ?)
@@ -119,7 +119,7 @@ class OracleWorkerLease {
         try {
             long now = System.currentTimeMillis();
             return jdbc.query("""
-                    SELECT owner_node, lease_until FROM amps_mm_instance WHERE id = 1
+                    SELECT owner_node, lease_until FROM zmm_mm_instance WHERE id = 1
                     """, rs -> {
                 if (!rs.next()) {
                     return "";
@@ -143,7 +143,7 @@ class OracleWorkerLease {
         heldUntilMs = 0L;
         try {
             jdbc.update("""
-                    UPDATE amps_mm_instance
+                    UPDATE zmm_mm_instance
                        SET owner_node = NULL, lease_until = 0, updated_at = ?
                      WHERE id = 1 AND owner_node = ?
                     """, System.currentTimeMillis(), nodeId);

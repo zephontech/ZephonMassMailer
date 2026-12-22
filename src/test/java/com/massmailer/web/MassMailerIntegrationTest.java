@@ -88,10 +88,10 @@ class MassMailerIntegrationTest {
     void resetDatabase() {
         TestMailConfig.SENT_MESSAGES.clear();
 
-        jdbc.update("DELETE FROM amps_mm_recipient");
-        jdbc.update("DELETE FROM amps_mm_campaign");
-        jdbc.update("DELETE FROM amps_mm_send_attempt");
-        jdbc.update("UPDATE amps_mm_instance SET owner_node = NULL, lease_until = 0, updated_at = 0 WHERE id = 1");
+        jdbc.update("DELETE FROM zmm_mm_recipient");
+        jdbc.update("DELETE FROM zmm_mm_campaign");
+        jdbc.update("DELETE FROM zmm_mm_send_attempt");
+        jdbc.update("UPDATE zmm_mm_instance SET owner_node = NULL, lease_until = 0, updated_at = 0 WHERE id = 1");
 
 
     }

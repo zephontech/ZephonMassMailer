@@ -28,7 +28,7 @@ class CampaignStore {
                    COUNT(CASE WHEN r.status = 'ACCEPTED' THEN 1 END) AS accepted,
                    COUNT(CASE WHEN r.status = 'REVIEW' THEN 1 END) AS review,
                    COUNT(CASE WHEN r.status = 'SKIPPED' THEN 1 END) AS skipped
-            FROM amps_mm_campaign c LEFT JOIN amps_mm_recipient r ON r.campaign_id = c.id
+            FROM zmm_mm_campaign c LEFT JOIN zmm_mm_recipient r ON r.campaign_id = c.id
             """;
     private static final String GROUP = """
              GROUP BY c.id, c.title, c.subject, c.status, c.max_per_hour, c.max_per_day,
@@ -78,7 +78,7 @@ class CampaignStore {
         var key = new GeneratedKeyHolder();
         db.update(connection -> {
             var statement = connection.prepareStatement("""
-                    INSERT INTO amps_mm_campaign
+                    INSERT INTO zmm_mm_campaign
                         (title, subject, html, status, max_per_hour, max_per_day, created_at, created_by)
                     VALUES (?, ?, ?, 'DRAFT', ?, ?, ?, ?)
                     """, new String[]{"ID"});
@@ -92,7 +92,7 @@ class CampaignStore {
             return statement;
         }, key);
         long id = Objects.requireNonNull(key.getKey()).longValue();
-        db.batchUpdate("INSERT INTO amps_mm_recipient (campaign_id, email, status) VALUES (?, ?, 'PENDING')",
+        db.batchUpdate("INSERT INTO zmm_mm_recipient (campaign_id, email, status) VALUES (?, ?, 'PENDING')",
                 recipients, INSERT_BATCH_SIZE, (statement, email) -> {
                     statement.setLong(1, id);
                     statement.setString(2, email);
@@ -112,7 +112,7 @@ class CampaignStore {
         }
         db.update(connection -> {
             var statement = connection.prepareStatement("""
-                    UPDATE amps_mm_campaign
+                    UPDATE zmm_mm_campaign
                        SET title = ?, subject = ?, html = ?, max_per_hour = ?, max_per_day = ?
                      WHERE id = ?
                     """);
@@ -135,11 +135,11 @@ class CampaignStore {
         Summary summary = db.query(SUMMARY + " WHERE c.id = ? " + GROUP, SUMMARY_ROW, id).stream().findFirst()
                 .orElseThrow(CampaignNotFound::new);
         String html = includeHtml
-                ? db.queryForObject("SELECT html FROM amps_mm_campaign WHERE id = ?", String.class, id)
+                ? db.queryForObject("SELECT html FROM zmm_mm_campaign WHERE id = ?", String.class, id)
                 : null;
         List<Recipient> reviewRecipients = summary.review() > 0
                 ? db.query("""
-                        SELECT id, email, status, note FROM amps_mm_recipient
+                        SELECT id, email, status, note FROM zmm_mm_recipient
                         WHERE campaign_id = ? AND status = 'REVIEW'
                         ORDER BY id FETCH FIRST ? ROWS ONLY
                         """,
@@ -178,7 +178,7 @@ class CampaignStore {
                 } else {
                     effectiveTime = scheduledAt == null ? now : scheduledAt;
                 }
-                db.update("UPDATE amps_mm_campaign SET status = 'QUEUED', scheduled_at = ?, queued_by = ? WHERE id = ?",
+                db.update("UPDATE zmm_mm_campaign SET status = 'QUEUED', scheduled_at = ?, queued_by = ? WHERE id = ?",
                         effectiveTime,
                         normalizeActor(actor),
                         id);
@@ -188,7 +188,7 @@ class CampaignStore {
                 if (!status.equals("QUEUED")) {
                     throw new IllegalArgumentException("Only a queued campaign can be paused.");
                 }
-                db.update("UPDATE amps_mm_campaign SET status = 'PAUSED' WHERE id = ?", id);
+                db.update("UPDATE zmm_mm_campaign SET status = 'PAUSED' WHERE id = ?", id);
             }
             case "retry-review", "skip-review" -> {
                 if (!status.equals("PAUSED") || !hasRecipients(id, "REVIEW")) {
@@ -196,7 +196,7 @@ class CampaignStore {
                 }
                 boolean retry = action.equals("retry-review");
                 db.update("""
-                        UPDATE amps_mm_recipient SET status = ?, note = ?
+                        UPDATE zmm_mm_recipient SET status = ?, note = ?
                         WHERE campaign_id = ? AND status = 'REVIEW'
                         """, retry ? "PENDING" : "SKIPPED", retry ? null : "Skipped after review", id);
                 completeIfFinished(id);
@@ -211,9 +211,9 @@ class CampaignStore {
         if ("QUEUED".equals(status) || hasRecipients(id, "SENDING")) {
             throw new IllegalArgumentException("Pause the campaign before deleting it.");
         }
-        db.update("DELETE FROM amps_mm_recipient WHERE campaign_id = ?", id);
-        db.update("DELETE FROM amps_mm_send_attempt WHERE campaign_id = ?", id);
-        db.update("DELETE FROM amps_mm_campaign WHERE id = ?", id);
+        db.update("DELETE FROM zmm_mm_recipient WHERE campaign_id = ?", id);
+        db.update("DELETE FROM zmm_mm_send_attempt WHERE campaign_id = ?", id);
+        db.update("DELETE FROM zmm_mm_campaign WHERE id = ?", id);
     }
 
     /** Overall system throughput across all campaigns (shown on the Dashboard overview). */
@@ -234,7 +234,7 @@ class CampaignStore {
             recent = db.queryForObject("""
                     SELECT COUNT(*) AS day_count, MAX(attempted_at) AS last_attempt,
                            COUNT(CASE WHEN attempted_at > ? THEN 1 END) AS hour_count
-                    FROM amps_mm_send_attempt WHERE attempted_at > ?
+                    FROM zmm_mm_send_attempt WHERE attempted_at > ?
                     """, (rs, row) -> {
                 long spacing = (HOUR + safeHourMax - 1) / safeHourMax;
                 long lastAttempt = rs.getLong("last_attempt");
@@ -245,7 +245,7 @@ class CampaignStore {
             recent = db.queryForObject("""
                     SELECT COUNT(*) AS day_count, MAX(attempted_at) AS last_attempt,
                            COUNT(CASE WHEN attempted_at > ? THEN 1 END) AS hour_count
-                    FROM amps_mm_send_attempt WHERE campaign_id = ? AND attempted_at > ?
+                    FROM zmm_mm_send_attempt WHERE campaign_id = ? AND attempted_at > ?
                     """, (rs, row) -> {
                 long spacing = (HOUR + safeHourMax - 1) / safeHourMax;
                 long lastAttempt = rs.getLong("last_attempt");
@@ -268,12 +268,12 @@ class CampaignStore {
         Long closingAttempt;
         if (campaignId == null) {
             closingAttempt = db.queryForObject("""
-                    SELECT attempted_at FROM amps_mm_send_attempt WHERE attempted_at > ?
+                    SELECT attempted_at FROM zmm_mm_send_attempt WHERE attempted_at > ?
                     ORDER BY attempted_at DESC OFFSET ? ROWS FETCH NEXT 1 ROW ONLY
                     """, Long.class, now - window, limit - 1);
         } else {
             closingAttempt = db.queryForObject("""
-                    SELECT attempted_at FROM amps_mm_send_attempt WHERE campaign_id = ? AND attempted_at > ?
+                    SELECT attempted_at FROM zmm_mm_send_attempt WHERE campaign_id = ? AND attempted_at > ?
                     ORDER BY attempted_at DESC OFFSET ? ROWS FETCH NEXT 1 ROW ONLY
                     """, Long.class, campaignId, now - window, limit - 1);
         }
@@ -287,7 +287,7 @@ class CampaignStore {
         }
         List<CandidateCampaign> candidates = db.query("""
                 SELECT id, max_per_hour, max_per_day
-                  FROM amps_mm_campaign
+                  FROM zmm_mm_campaign
                  WHERE status = 'QUEUED' AND scheduled_at <= ?
                  ORDER BY scheduled_at, id
                 """, (rs, row) -> new CandidateCampaign(rs.getLong(1), rs.getInt(2), rs.getInt(3)), now);
@@ -301,7 +301,7 @@ class CampaignStore {
             }
             Work work = db.query("""
                     SELECT r.id, r.email, c.subject, c.html
-                    FROM amps_mm_recipient r JOIN amps_mm_campaign c ON c.id = r.campaign_id
+                    FROM zmm_mm_recipient r JOIN zmm_mm_campaign c ON c.id = r.campaign_id
                     WHERE r.campaign_id = ? AND c.scheduled_at <= ? AND r.status = 'PENDING'
                     ORDER BY r.id FETCH FIRST 1 ROW ONLY
                     """,
@@ -312,8 +312,8 @@ class CampaignStore {
                 completeIfFinished(candidate.id());
                 continue;
             }
-            db.update("UPDATE amps_mm_recipient SET status = 'SENDING' WHERE id = ?", work.recipientId());
-            db.update("INSERT INTO amps_mm_send_attempt (campaign_id, attempted_at) VALUES (?, ?)",
+            db.update("UPDATE zmm_mm_recipient SET status = 'SENDING' WHERE id = ?", work.recipientId());
+            db.update("INSERT INTO zmm_mm_send_attempt (campaign_id, attempted_at) VALUES (?, ?)",
                     candidate.id(), System.currentTimeMillis());
             return work;
         }
@@ -323,23 +323,23 @@ class CampaignStore {
     @Transactional
     public void finish(Work work, String failure) {
         lockCampaign(work.campaignId());
-        db.update("UPDATE amps_mm_recipient SET status = ?, note = ? WHERE id = ?",
+        db.update("UPDATE zmm_mm_recipient SET status = ?, note = ? WHERE id = ?",
                 failure == null ? "ACCEPTED" : "REVIEW", failure, work.recipientId());
         if (failure == null) {
             completeIfFinished(work.campaignId());
         } else {
-            db.update("UPDATE amps_mm_campaign SET status = 'PAUSED' WHERE id = ?", work.campaignId());
+            db.update("UPDATE zmm_mm_campaign SET status = 'PAUSED' WHERE id = ?", work.campaignId());
         }
     }
 
     @Transactional
     public void recoverInterrupted() {
         db.update("""
-                UPDATE amps_mm_campaign SET status = 'PAUSED' WHERE id IN
-                    (SELECT campaign_id FROM amps_mm_recipient WHERE status = 'SENDING')
+                UPDATE zmm_mm_campaign SET status = 'PAUSED' WHERE id IN
+                    (SELECT campaign_id FROM zmm_mm_recipient WHERE status = 'SENDING')
                 """);
         db.update("""
-                UPDATE amps_mm_recipient
+                UPDATE zmm_mm_recipient
                    SET status = 'REVIEW', note = 'The application stopped during the SMTP attempt.'
                  WHERE status = 'SENDING'
                 """);
@@ -347,26 +347,26 @@ class CampaignStore {
 
     private boolean hasAnySending() {
         Integer count = db.queryForObject(
-                "SELECT COUNT(*) FROM amps_mm_recipient WHERE status = 'SENDING'", Integer.class);
+                "SELECT COUNT(*) FROM zmm_mm_recipient WHERE status = 'SENDING'", Integer.class);
         return count != null && count > 0;
     }
 
     private String lockCampaign(long id) {
-        return db.queryForList("SELECT status FROM amps_mm_campaign WHERE id = ? FOR UPDATE", String.class, id)
+        return db.queryForList("SELECT status FROM zmm_mm_campaign WHERE id = ? FOR UPDATE", String.class, id)
                 .stream().findFirst().orElseThrow(CampaignNotFound::new);
     }
 
     private boolean hasRecipients(long id, String status) {
         Integer count = db.queryForObject("""
-                SELECT COUNT(*) FROM amps_mm_recipient WHERE campaign_id = ? AND status = ?
+                SELECT COUNT(*) FROM zmm_mm_recipient WHERE campaign_id = ? AND status = ?
                 """, Integer.class, id, status);
         return count != null && count > 0;
     }
 
     private void completeIfFinished(long id) {
         db.update("""
-                UPDATE amps_mm_campaign SET status = 'COMPLETE' WHERE id = ? AND NOT EXISTS
-                    (SELECT 1 FROM amps_mm_recipient WHERE campaign_id = ? AND status IN ('PENDING', 'SENDING', 'REVIEW'))
+                UPDATE zmm_mm_campaign SET status = 'COMPLETE' WHERE id = ? AND NOT EXISTS
+                    (SELECT 1 FROM zmm_mm_recipient WHERE campaign_id = ? AND status IN ('PENDING', 'SENDING', 'REVIEW'))
                 """, id, id);
     }
 
