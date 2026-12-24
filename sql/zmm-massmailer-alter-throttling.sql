@@ -8,6 +8,12 @@ ALTER TABLE zmm_mm_campaign ADD (
     max_per_day  NUMBER(10) DEFAULT 100 NOT NULL
 );
 
+-- Preserve the legacy limits above for existing rows. Use new defaults for future inserts.
+ALTER TABLE zmm_mm_campaign MODIFY (
+    max_per_hour DEFAULT 5000,
+    max_per_day DEFAULT 100000
+);
+
 ALTER TABLE zmm_mm_send_attempt ADD (
     campaign_id NUMBER(19)
 );

@@ -15,6 +15,7 @@ class SchemaMigrationTest {
             var schema = new MassMailerSchemaInitializer(jdbc, true);
             schema.initialize();
             jdbc.update("INSERT INTO zmm_mm_campaign (title,subject,html,status,created_at) VALUES ('A','B','C','PAUSED',1)");
+            jdbc.execute("ALTER TABLE zmm_mm_campaign DROP COLUMN throttle_enabled");
             jdbc.update("INSERT INTO zmm_mm_recipient (campaign_id,email,status) VALUES (1,'a@example.test','PENDING')");
             jdbc.update("INSERT INTO zmm_mm_send_attempt (campaign_id,attempted_at) VALUES (1,1)");
             jdbc.update("UPDATE zmm_mm_instance SET updated_at=42");
@@ -32,7 +33,7 @@ class SchemaMigrationTest {
                     SELECT COUNT(*) FROM zmm_mm_campaign c
                     JOIN zmm_mm_recipient r ON r.campaign_id=c.id
                     JOIN zmm_mm_send_attempt a ON a.campaign_id=c.id
-                    WHERE c.status='PAUSED' AND r.status='PENDING'
+                    WHERE c.throttle_enabled=1 AND c.status='PAUSED' AND r.status='PENDING'
                     """, Integer.class)).isOne();
             assertThat(jdbc.queryForObject("SELECT updated_at FROM zmm_mm_instance", Integer.class)).isEqualTo(42);
         }

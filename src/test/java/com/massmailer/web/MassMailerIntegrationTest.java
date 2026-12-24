@@ -18,6 +18,9 @@ import jakarta.mail.internet.MimeMessage;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -42,8 +45,6 @@ import org.springframework.test.web.servlet.MockMvc;
         "massmailer.smtp.host=localhost",
         "massmailer.smtp.port=1025",
         "massmailer.from-email=sender@example.test",
-        "massmailer.max-per-hour=600",
-        "massmailer.max-per-day=100",
         "spring.task.scheduling.enabled=false"
 })
 @ActiveProfiles({"dev", "test"})
@@ -77,6 +78,9 @@ class MassMailerIntegrationTest {
 
     @Autowired
     private CampaignWorker campaignWorker;
+
+    @Autowired
+    private DeliverySettings settings;
 
     @Autowired
     private OracleWorkerLease primaryLease;
@@ -186,10 +190,239 @@ class MassMailerIntegrationTest {
     }
 
     @Test
+    void continuesAfterUnconfirmedSmtpDeliveriesAndHoldsOnlyThoseForReview() throws Exception {
+        var attempted = new ArrayList<String>();
+        var sender = new CampaignMailSender(settings, false) {
+            @Override
+            void sendHtml(String email, String subject, String html) {
+                attempted.add(email);
+                if (email.startsWith("uncertain")) {
+                    throw new org.springframework.mail.MailSendException("Lost SMTP confirmation");
+                }
+            }
+        };
+        var worker = new CampaignWorker(campaignStore, sender, settings, primaryLease);
+        var emails = List.of("uncertain1@example.test", "ok@example.test",
+                "uncertain2@example.test", "last@example.test");
+        long id = campaignStore.create("Review", "Subject", "<p>Hi</p>", 1, 1, false, emails, "ADMIN01");
+        primaryLease.onReady();
+        campaignStore.changeStatus(id, "start-now", null, "ADMIN01");
+        try {
+            worker.sendNext().get(5, TimeUnit.SECONDS);
+            assertThat(attempted).containsExactlyElementsOf(emails);
+            var result = campaignStore.summaries().get(0);
+            assertThat(result.status()).isEqualTo("PAUSED");
+            assertThat(result.accepted()).isEqualTo(2);
+            assertThat(result.review()).isEqualTo(2);
+            assertThat(result.pending()).isZero();
+            campaignStore.changeStatus(id, "skip-review", null, "ADMIN01");
+            assertThat(campaignStore.summaries().get(0).status()).isEqualTo("COMPLETE");
+        } finally {
+            worker.shutdown();
+        }
+    }
+
+    @Test
+    void canResumePendingRecipientsWhileEarlierAttemptsRemainOnHold() {
+        long id = campaignStore.create("Paused", "Subject", "<p>Hi</p>", 1, 1, false,
+                List.of("uncertain@example.test", "pending@example.test"), "ADMIN01");
+        primaryLease.onReady();
+        campaignStore.changeStatus(id, "start-now", null, "ADMIN01");
+        var work = campaignStore.claim(System.currentTimeMillis());
+        campaignStore.finish(work, "No confirmation", true);
+        assertThat(campaignStore.summaries().get(0).status()).isEqualTo("PAUSED");
+        campaignStore.changeStatus(id, "start-now", null, "ADMIN01");
+        campaignWorker.sendNext().join();
+        assertThat(TestMailConfig.SENT_MESSAGES).hasSize(1);
+        assertThat(campaignStore.detail(id, false).reviewRecipients().get(0).email())
+                .isEqualTo("uncertain@example.test");
+        assertThat(campaignStore.summaries().get(0).accepted()).isOne();
+    }
+
+    @Test
+    void maximumSpeedBypassesBothLimitsAndKeepsAttemptHistory() throws Exception {
+        var csv = new MockMultipartFile("recipients", "list.csv", "text/csv",
+                "email\na@example.test\nb@example.test\nc@example.test\n".getBytes(StandardCharsets.UTF_8));
+        var admin = oauth2Login().authorities(new SimpleGrantedAuthority("ROLE_ADMIN"));
+        mockMvc.perform(multipart("/api/campaigns").file(csv).param("title", "Fast")
+                        .param("subject", "Hello").param("html", "<p>Hello</p>")
+                        .param("maxPerHour", "1").param("maxPerDay", "1").param("throttleEnabled", "false")
+                        .header("X-MassMailer-Request", "same-origin").with(csrf()).with(admin))
+                .andExpect(status().isCreated());
+        var campaign = campaignStore.summaries().get(0);
+        assertThat(campaign.throttleEnabled()).isFalse();
+        long id = campaign.id();
+        primaryLease.onReady();
+        campaignStore.changeStatus(id, "start-now", null, "ADMIN01");
+        campaignWorker.sendNext().get(5, TimeUnit.SECONDS);
+        assertThat(campaignStore.summaries().get(0).accepted()).isEqualTo(3);
+        assertThat(campaignStore.detail(id, false).campaignRate().day()).isEqualTo(3);
+    }
+
+    @Test
+    void pausedCampaignCanRestoreThrottlingWithExistingAttempts() throws Exception {
+        long id = campaignStore.create("Modes", "Subject", "<p>Hello</p>", 1, 1, true,
+                List.of("a@example.test", "b@example.test"), "ADMIN01");
+        primaryLease.onReady();
+        campaignStore.changeStatus(id, "start-now", null, "ADMIN01");
+        campaignWorker.sendNext().join();
+        campaignStore.changeStatus(id, "pause", null, "ADMIN01");
+        for (boolean enabled : List.of(false, true, false)) {
+            mockMvc.perform(put("/api/campaigns/" + id)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .header("X-MassMailer-Request", "same-origin")
+                            .content("""
+                                    {"title":"Modes","subject":"Subject","html":"<p>Hello</p>",
+                                     "maxPerHour":1,"maxPerDay":1,"throttleEnabled":%s}
+                                    """.formatted(enabled))
+                            .with(csrf()).with(oauth2Login().authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+                    .andExpect(status().isNoContent());
+            var detail = campaignStore.detail(id, false);
+            assertThat(detail.campaign().throttleEnabled()).isEqualTo(enabled);
+            assertThat(detail.campaignRate().nextAttemptAt() > System.currentTimeMillis()).isEqualTo(enabled);
+        }
+        campaignStore.changeStatus(id, "start-now", null, "ADMIN01");
+        campaignWorker.sendNext().join();
+        assertThat(campaignStore.summaries().get(0).accepted()).isEqualTo(2);
+    }
+
+    @Test
+    void fiveDeliveriesShareQuotaAndDrainOnPause() throws Exception {
+        var started = new CountDownLatch(5);
+        var release = new CountDownLatch(1);
+        var recipients = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        var sender = new CampaignMailSender(settings, false) {
+            @Override
+            void sendHtml(String email, String subject, String html) throws Exception {
+                recipients.add(email);
+                started.countDown();
+                if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Test timed out");
+            }
+        };
+        var worker = new CampaignWorker(campaignStore, sender, settings, primaryLease);
+        long id = campaignStore.create("Concurrent", "Subject", "<p>Hello</p>", 1000000, 6, true,
+                List.of("a@example.test", "b@example.test", "c@example.test", "d@example.test",
+                        "e@example.test", "f@example.test", "g@example.test"), "ADMIN01");
+        primaryLease.onReady();
+        campaignStore.changeStatus(id, "start-now", null, "ADMIN01");
+        try {
+            var attempts = new ArrayList<CompletableFuture<Void>>();
+            for (int i = 0; i < 5; i++) {
+                attempts.add(worker.sendNext());
+                Thread.sleep(10);
+            }
+            assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+            worker.sendNext();
+            assertThat(campaignStore.summaries().get(0).sending()).isEqualTo(5);
+            assertThat(recipients).hasSize(5);
+            campaignStore.changeStatus(id, "pause", null, "ADMIN01");
+            release.countDown();
+            attempts.forEach(CompletableFuture::join);
+            worker.sendNext().join();
+            assertThat(campaignStore.summaries().get(0).accepted()).isEqualTo(5);
+            campaignStore.changeStatus(id, "start-now", null, "ADMIN01");
+            worker.sendNext().join();
+            Thread.sleep(10);
+            worker.sendNext().join();
+            assertThat(campaignStore.summaries().get(0).accepted()).isEqualTo(6);
+            assertThat(recipients).hasSize(6);
+        } finally {
+            release.countDown();
+            worker.shutdown();
+        }
+    }
+
+    @Test
+    void skipsInvalidStoredAddressWithoutUsingQuotaAndContinues() {
+        long id = campaignStore.create("Campaign", "Subject", "<p>Hello</p>", 60, 1, true,
+                java.util.List.of("malformed", "valid@example.test"), "ADMIN01");
+        campaignStore.changeStatus(id, "start-now", null, "ADMIN01");
+        primaryLease.onReady();
+        campaignWorker.sendNext().join();
+        campaignWorker.sendNext().join();
+        assertThat(TestMailConfig.SENT_MESSAGES).hasSize(1);
+        var summary = campaignStore.summaries().get(0);
+        assertThat(summary.status()).isEqualTo("COMPLETE");
+        assertThat(summary.skipped()).isOne();
+        assertThat(summary.accepted()).isOne();
+    }
+
+    @Test
+    void identifiesOnlyTheRejectedRecipientInSpringMailErrors() throws Exception {
+        var address = new jakarta.mail.internet.InternetAddress("bad@example.test");
+        var rejection = new jakarta.mail.SendFailedException("Rejected", null, null, null,
+                new jakarta.mail.Address[]{address});
+        var error = new org.springframework.mail.MailSendException(java.util.Map.of("message", rejection));
+        assertThat(CampaignWorker.rejectedRecipient(error, "bad@example.test")).isTrue();
+        assertThat(CampaignWorker.rejectedRecipient(error, "other@example.test")).isFalse();
+        assertThat(CampaignWorker.rejectedRecipient(new jakarta.mail.MessagingException(), "bad@example.test")).isFalse();
+    }
+
+    @Test
+    void validationDeduplicatesAndReturnsAllInvalidRowsWithoutCreatingACampaign() throws Exception {
+        String content = "\ufeffEMAIL,name\n Alpha@example.test ,A\nALPHA@example.test,B\nb@example.test,C\n"
+                + ",blank\n" + "not-an-email,invalid\n".repeat(49);
+        var csv = new MockMultipartFile("recipients", "list.csv", "text/csv", content.getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(multipart("/api/email-validation").file(csv)
+                        .header("X-MassMailer-Request", "same-origin").with(csrf())
+                        .with(oauth2Login().authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.emails.length()").value(2))
+                .andExpect(jsonPath("$.emails[0]").value("Alpha@example.test"))
+                .andExpect(jsonPath("$.emails[1]").value("b@example.test"))
+                .andExpect(jsonPath("$.duplicates").value(1))
+                .andExpect(jsonPath("$.invalid.length()").value(50))
+                .andExpect(jsonPath("$.invalid[0].email").value(""))
+                .andExpect(jsonPath("$.invalid[49].number").value(53));
+        assertThat(campaignStore.summaries()).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM zmm_mm_recipient", Integer.class)).isZero();
+    }
+
+    @Test
+    void validationSupportsAllInvalidListsAndRestrictsAccess() throws Exception {
+        var csv = new MockMultipartFile("recipients", "list.csv", "text/csv",
+                "email\nbad\n".getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(multipart("/api/email-validation").file(csv)
+                        .header("X-MassMailer-Request", "same-origin").with(csrf())
+                        .with(oauth2Login().authorities(new SimpleGrantedAuthority("ROLE_READER"))))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(multipart("/api/email-validation").file(csv)
+                        .header("X-MassMailer-Request", "same-origin").with(csrf())
+                        .with(oauth2Login().authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.emails").isEmpty())
+                .andExpect(jsonPath("$.invalid[0].email").value("bad"));
+        assertThat(campaignStore.summaries()).isEmpty();
+    }
+
+    @Test
+    void countsEveryInvalidImportEvenBeyondTheTenRowWarning() throws Exception {
+        var rows = new StringBuilder("email,name\n");
+        for (int i = 1; i <= 2000; i++) rows.append("recipient").append(i).append("@example.test,test\n");
+        rows.append(",blank\n").append("x".repeat(321)).append(",long\n");
+        rows.append("missing-at,invalid\n".repeat(48));
+        var csv = new MockMultipartFile("recipients", "list.csv", "text/csv",
+                rows.toString().getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(multipart("/api/campaigns").file(csv).param("title", "Import totals")
+                        .param("subject", "Hello").param("html", "<p>Hello</p>")
+                        .header("X-MassMailer-Request", "same-origin").with(csrf())
+                        .with(oauth2Login().authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.invalidCount").value(50))
+                .andExpect(jsonPath("$.invalidRows.length()").value(10));
+        var summary = campaignStore.summaries().get(0);
+        assertThat(summary.total()).isEqualTo(2050);
+        assertThat(summary.pending()).isEqualTo(2000);
+        assertThat(summary.skipped()).isEqualTo(50);
+        assertThat(summary.importSkipped()).isEqualTo(50);
+        assertThat(campaignStore.detail(summary.id(), false).campaignRate().day()).isZero();
+    }
+
+    @Test
     void createsQueuesAndDeliversHtmlCampaignViaConfiguredRelay() throws Exception {
         MockMultipartFile csv = new MockMultipartFile(
                 "recipients", "recipients.csv", "text/csv",
-                "email\nreal-user@example.test\n".getBytes(StandardCharsets.UTF_8));
+                "email\nmissing-at\nreal-user@example.test\nbad@@example.test\n".getBytes(StandardCharsets.UTF_8));
 
         String createResponse = mockMvc.perform(multipart("/api/campaigns")
                         .file(csv)
@@ -204,7 +437,7 @@ class MassMailerIntegrationTest {
                 .andExpect(status().isCreated())
                 .andReturn().getResponse().getContentAsString();
 
-        assertThat(createResponse).contains("\"id\":");
+        assertThat(createResponse).contains("\"id\":", "\"invalidCount\":2", "\"invalidRows\":[1,3]");
         long campaignId = campaignStore.summaries().get(0).id();
         assertThat(campaignStore.summaries().get(0).createdBy()).isEqualTo("ADMIN01");
 
@@ -214,7 +447,12 @@ class MassMailerIntegrationTest {
                                 .attributes(attrs -> attrs.put("preferred_username", "ADMIN01"))
                                 .authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.campaign.total").value(1))
+                .andExpect(jsonPath("$.campaign.throttleEnabled").value(true))
+                .andExpect(jsonPath("$.campaign.maxPerHour").value(5000))
+                .andExpect(jsonPath("$.campaign.maxPerDay").value(100000))
+                .andExpect(jsonPath("$.campaign.total").value(3))
+                .andExpect(jsonPath("$.campaign.skipped").value(2))
+                .andExpect(jsonPath("$.campaign.importSkipped").value(2))
                 .andExpect(jsonPath("$.campaign.pending").value(1))
                 .andExpect(jsonPath("$.reviewRecipients").isEmpty())
                 .andExpect(jsonPath("$.recipients").doesNotExist());
@@ -232,7 +470,7 @@ class MassMailerIntegrationTest {
         primaryLease.onReady();
         assertThat(primaryLease.hasActiveLease()).isTrue();
 
-        campaignWorker.sendNext();
+        campaignWorker.sendNext().join();
 
         assertThat(TestMailConfig.SENT_MESSAGES).hasSize(1);
         MimeMessage sent = TestMailConfig.SENT_MESSAGES.get(0);
@@ -248,6 +486,8 @@ class MassMailerIntegrationTest {
                                 .authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.campaigns[0].status").value("COMPLETE"))
+                .andExpect(jsonPath("$.campaigns[0].skipped").value(2))
+                .andExpect(jsonPath("$.campaigns[0].importSkipped").value(2))
                 .andExpect(jsonPath("$.campaigns[0].accepted").value(1))
                 .andExpect(jsonPath("$.campaigns[0].createdBy").value("ADMIN01"))
                 .andExpect(jsonPath("$.campaigns[0].queuedBy").value("ADMIN01"))
@@ -448,8 +688,8 @@ class MassMailerIntegrationTest {
                 .andExpect(status().isNoContent());
 
         primaryLease.onReady();
-        campaignWorker.sendNext();
-        campaignWorker.sendNext(); // Blocked by Campaign A's 1/day cap!
+        campaignWorker.sendNext().join();
+        campaignWorker.sendNext().join(); // Blocked by Campaign A's 1/day cap!
 
         assertThat(TestMailConfig.SENT_MESSAGES).hasSize(1);
         assertThat(TestMailConfig.SENT_MESSAGES.get(0).getSubject()).isEqualTo("Original Subject");
@@ -498,7 +738,7 @@ class MassMailerIntegrationTest {
 
         // Wait 5ms so spacing (3.6ms at 1,000,000/hr) has elapsed, then send 2nd recipient with updated subject!
         Thread.sleep(10L);
-        campaignWorker.sendNext();
+        campaignWorker.sendNext().join();
 
         assertThat(TestMailConfig.SENT_MESSAGES).hasSize(2);
         assertThat(TestMailConfig.SENT_MESSAGES.get(1).getSubject()).isEqualTo("Updated Subject");

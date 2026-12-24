@@ -23,8 +23,8 @@ class DeliverySettings {
             @Value("${massmailer.delivery-disabled:false}") boolean disabled,
             @Value("${massmailer.redirect-to:}") String redirect,
             @Value("${massmailer.signing-enabled:false}") boolean signing,
-            @Value("${massmailer.max-per-hour:600}") int hourly,
-            @Value("${massmailer.max-per-day:100}") int daily) {
+            @Value("${massmailer.max-per-hour:5000}") int hourly,
+            @Value("${massmailer.max-per-day:100000}") int daily) {
         if (hourly < 1 || daily < 1 || port < 1 || port > 65535) {
             throw new IllegalArgumentException("Invalid sending limits or SMTP port.");
         }

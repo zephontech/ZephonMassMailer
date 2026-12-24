@@ -29,8 +29,9 @@ class MassMailerSchemaInitializer {
                 subject VARCHAR2(250 CHAR) NOT NULL,
                 html CLOB NOT NULL,
                 status VARCHAR2(16 CHAR) NOT NULL,
-                max_per_hour NUMBER(10) DEFAULT 600 NOT NULL,
-                max_per_day NUMBER(10) DEFAULT 100 NOT NULL,
+                max_per_hour NUMBER(10) DEFAULT 5000 NOT NULL,
+                max_per_day NUMBER(10) DEFAULT 100000 NOT NULL,
+                throttle_enabled NUMBER(1) DEFAULT 1 NOT NULL CHECK (throttle_enabled IN (0, 1)),
                 created_at NUMBER(19) NOT NULL,
                 scheduled_at NUMBER(19),
                 created_by VARCHAR2(128 CHAR),
@@ -109,6 +110,10 @@ class MassMailerSchemaInitializer {
             if (tables.contains("AMPS_MM_" + suffix)) {
                 jdbc.execute("ALTER TABLE AMPS_MM_" + suffix + " RENAME TO ZMM_MM_" + suffix);
             }
+        }
+        if (tables.contains("ZMM_MM_CAMPAIGN") || tables.contains("AMPS_MM_CAMPAIGN")) {
+            jdbc.execute("ALTER TABLE zmm_mm_campaign ADD COLUMN IF NOT EXISTS throttle_enabled "
+                    + "NUMBER(1) DEFAULT 1 NOT NULL CHECK (throttle_enabled IN (0, 1))");
         }
         for (String suffix : List.of("CAMPAIGN_STATUS_IDX", "RECIPIENT_CAMP_IDX",
                 "SEND_ATTEMPT_TM_IDX", "SEND_ATTEMPT_CAMP_IDX")) {

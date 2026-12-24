@@ -2,7 +2,7 @@
 
 ### 1. Prepare the recipient list and message
 
-Save the recipient list as a UTF-8, comma-delimited CSV with a header named `email`. Use one email address per row. Zephon trims addresses and combines duplicate addresses regardless of case. If validation flags an invalid address or malformed row, fix the CSV before saving the draft.
+Save the recipient list as a UTF-8, comma-delimited CSV with a header named `email`. Use one email address per row. Zephon trims addresses and combines duplicate addresses regardless of case. Zephon skips invalid addresses and warns you after saving, listing up to ten recipient row numbers (excluding the header). A malformed CSV or a list with no valid addresses still blocks the import.
 
 ```csv
 email
@@ -22,16 +22,34 @@ Write or export the email as a UTF-8 HTML file. Use [`recipients.csv`](../recipi
 
 Tomcat or a reverse proxy may apply a lower request limit. Tomcat's `maxPostSize` also applies to form parameters such as the HTML body. [Tomcat HTTP connector limits](https://tomcat.apache.org/tomcat-10.1-doc/config/http.html#Common_Attributes)
 
+### Optional email validation
+
+Open **Email Validation**, select your CSV and choose **Validate emails**. Zephon checks syntax, trims whitespace and keeps the first occurrence of each valid address regardless of case. It does not contact mailboxes. Invalid addresses are listed 25 per page with row numbers counting from the first record after the header.
+
+Use **Download invalid CSV** before leaving the page to save every invalid row. An apostrophe protects spreadsheet cells starting with a formula character. **Create campaign from clean list** opens the draft form with an email-only CSV already attached. The draft is saved only when you select **Save draft**. Validation results are discarded on leaving the page or selecting **Clear**. They do not appear in campaign skip counts.
+
+### Test both import paths
+
+Use [recipients-2000.csv](../recipients-2000.csv) with FakeMailServer. The file contains 2,000 unique valid addresses and 50 malformed addresses. Use the local test relay and check the SMTP destination before starting a campaign.
+
+| Workflow | Total in draft | Pending | Skipped at import |
+| --- | ---: | ---: | ---: |
+| Attach the original CSV directly to a new campaign | 2,050 | 2,000 | 50 |
+| Choose **Create campaign from clean list** after validation | 2,000 | 2,000 | 0 |
+
+Validation shows two pages of 25 invalid rows. The download includes both pages. Either path should produce 2,000 SMTP attempts if every address passes the pre-send check and there are no retries.
+
 ### 2. Create a draft and queue it
 
-1. Select **New campaign**.
+1. Select **New campaign** or continue from **Email Validation**.
 2. Enter a **Campaign name** and **Email subject**. The campaign name identifies it on the dashboard. Recipients see the email subject.
-3. Select the **Recipient CSV**.
+3. Leave **Enable delivery throttling** checked to enforce the hourly and daily limits. Clear it for **Maximum speed** only if your relay supports the volume. Select the **Recipient CSV** unless the validated file is already attached.
 4. Use **Load an HTML file** or paste the content into **HTML message**.
 5. Select **Preview HTML** and check the body. Use a received test email to verify how the message renders in an email client.
 6. Select **Save draft**. Zephon opens the draft so you can review the recipient count and details before queueing.
-7. Leave **Schedule for** blank to queue it for immediate processing, or pick a date and time. The time you enter is in the browser's local time zone.
-8. Select **Queue campaign** and confirm the prompt. A scheduled campaign becomes eligible at its scheduled time. The worker sends when there is capacity under both rate limits.
+7. For immediate delivery, select **Start Now**, verify the destination and pending count, then select **Start Sending Now**. For future delivery, enter a date and time in the browser’s local time zone and select **Schedule campaign**.
+
+To change delivery modes, edit a draft or pause a queued campaign first. Maximum speed removes spacing and caps. Turning throttling back on counts earlier attempts within the rolling windows.
 
 ### 3. Follow campaign progress
 
@@ -45,16 +63,17 @@ Open the campaign from **Campaign dashboard**. The details page refreshes approx
 | **Paused** | Waiting for a resume action or recipient review. |
 | **Complete** | Each recipient has reached an accepted or skipped status. Review the totals for the outcome. |
 
-The **Recipients** panel shows `accepted / total` and individual statuses. Use **Previous** and **Next** for campaigns with more than 100 recipients. **Accepted** means the SMTP server accepted the message for processing. Use your mail provider's logs and the recipient's inbox to check subsequent delivery.
+The **Recipient summary** counts unique valid addresses plus invalid CSV rows. **Skipped** includes invalid rows saved at import and recipients skipped later. The breakdown shows both counts. Duplicate valid addresses are combined. **Accepted** means the SMTP server accepted the message for processing. Use your mail provider's logs and the recipient's inbox to check subsequent delivery.
 
-The main dashboard gives totals across campaigns and shows the **Last hour** and **Last 24 hours** meters. Both meters count SMTP attempts, including attempts that end in an error. The hourly setting also spaces attempts. At the default of `600` per hour, attempts are spaced at least six seconds apart. The daily limit can still stop sending earlier. For example, a `100` per day cap leaves any remaining recipients queued after the hundredth attempt in the last 24 hours. Capacity opens as old attempts age out of their window. The worker resumes automatically when both windows allow a send.
+The main dashboard gives totals across campaigns and shows the **Last hour** and **Last 24 hours** meters. Both meters count SMTP attempts, including attempts that end in an error. The hourly setting also spaces attempts. New campaigns default to 5,000 attempts per hour (at least 720 milliseconds apart) and 100,000 per rolling 24 hours. Five delivery threads are shared across campaigns on the active server. Each campaign has one set of limits shared by all threads. The **Sending** count shows active deliveries for that campaign. Pausing stops new attempts and lets active deliveries finish. Actual throughput depends on the SMTP relay and worker capacity. Capacity opens as old attempts age out of their window. The worker resumes automatically when both windows allow a send.
 
 ### 4. Pause, resume, or review a problem
 
 - **Pause campaign** stops new attempts for a queued campaign. An attempt that has already started can finish and update the dashboard.
-- **Resume campaign** queues the remaining recipients. Leave the schedule blank to resume as soon as capacity is available, or enter a future time.
-- **Needs review** means an SMTP error or interruption left a recipient's outcome uncertain. Zephon pauses the campaign. Check the provider's logs first. If you retry a message the server already accepted, the recipient may get a duplicate.
-- **Mark for retry** moves recipients needing review back to pending. Select **Resume campaign** to send them when ready.
+- **Resume Now** queues pending recipients and leaves any recipients awaiting review on hold. You can also schedule a future start.
+- **Skipped** includes invalid addresses found at import, addresses that fail the pre-send check or that SMTP reports as invalid. The campaign continues. Only SMTP attempts count toward sending limits.
+- **Needs review** means an SMTP error or interruption left a recipient's outcome uncertain. Zephon continues with pending recipients and pauses for review once all active deliveries finish and no pending recipients remain. You can resume pending recipients without retrying messages held for review. Authentication failures, refused connections and interrupted worker recovery still pause the campaign immediately. Check the provider's logs first. If you retry a message the server already accepted, the recipient may get a duplicate.
+- **Mark for retry** moves all recipients needing review back to pending, including entries beyond the first 50 displayed. Select **Resume Now** to send them when ready.
 - **Skip reviewed** records those recipients as skipped and leaves earlier accepted recipients recorded. If more recipients are pending, resume the campaign to process them.
 
 After Zephon restarts, the worker resumes eligible queued campaigns from the campaign database. An attempt interrupted during SMTP moves to **Needs review**. A campaign you paused stays paused until you resume it.

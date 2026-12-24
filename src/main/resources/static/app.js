@@ -9,7 +9,30 @@ const statusNames = {
     SENDING: 'Sending', ACCEPTED: 'Accepted', REVIEW: 'Needs review', SKIPPED: 'Skipped'
 };
 
+function syncThrottling(prefix) {
+    const enabled = byId(prefix + '-throttle').checked;
+    byId(prefix + '-max-hour').disabled = !enabled;
+    byId(prefix + '-max-day').disabled = !enabled;
+    byId(prefix + '-speed-warning').hidden = enabled;
+}
+
+for (const prefix of ['compose', 'edit']) {
+    byId(prefix + '-throttle').addEventListener('change', () => syncThrottling(prefix));
+    syncThrottling(prefix);
+}
+
+function deliveryLimits(prefix, fallback) {
+    const throttleEnabled = byId(prefix + '-throttle').checked;
+    function limit(period, defaultValue) {
+        const field = byId(prefix + '-max-' + period);
+        const n = field.valueAsNumber;
+        return Number.isInteger(n) && n >= Number(field.min) && n <= Number(field.max) ? n : defaultValue;
+    }
+    return {throttleEnabled, maxPerHour: limit('hour', fallback.maxPerHour), maxPerDay: limit('day', fallback.maxPerDay)};
+}
+
 let activeHash;
+let importWarning;
 let requestInProgress = false;
 let currentDetail;
 let cachedDetailHtml = '';
@@ -183,7 +206,7 @@ function renderDashboard(data) {
         badge.dataset.scheduledAt = campaign.scheduledAt ?? '';
         row.insertCell().append(badge);
         row.insertCell().textContent = `${formatNumber.format(campaign.accepted)} / ${formatNumber.format(campaign.total)}`;
-        row.insertCell().textContent = `${formatNumber.format(campaign.maxPerHour)}/hr · ${formatNumber.format(campaign.maxPerDay)}/day`;
+        row.insertCell().textContent = !campaign.throttleEnabled ? 'Maximum speed' : `${formatNumber.format(campaign.maxPerHour)}/hr · ${formatNumber.format(campaign.maxPerDay)}/day`;
         row.insertCell().textContent = campaign.createdBy || '–';
         row.insertCell().textContent = formatDate.format(campaign.createdAt);
     }
@@ -223,20 +246,27 @@ function renderDetail(detail) {
     byId('count-accepted').textContent = formatNumber.format(campaign.accepted);
     byId('count-review').textContent = formatNumber.format(campaign.review);
     byId('count-skipped').textContent = formatNumber.format(campaign.skipped);
+    const breakdown = byId('skip-breakdown');
+    breakdown.hidden = campaign.skipped === 0;
+    breakdown.textContent = `Skipped at import: ${formatNumber.format(campaign.importSkipped)}. `
+        + `Skipped during delivery or review: ${formatNumber.format(campaign.skipped - campaign.importSkipped)}.`;
 
     const cRate = detail.campaignRate || {hour: 0, day: 0, nextAttemptAt: Date.now()};
-    byId('detail-hour-count').textContent = `${formatNumber.format(cRate.hour)} / ${formatNumber.format(campaign.maxPerHour)}`;
-    byId('detail-hour-meter').max = Math.max(1, campaign.maxPerHour);
-    byId('detail-hour-meter').value = cRate.hour;
-
-    byId('detail-day-count').textContent = `${formatNumber.format(cRate.day)} / ${formatNumber.format(campaign.maxPerDay)}`;
-    byId('detail-day-meter').max = Math.max(1, campaign.maxPerDay);
-    byId('detail-day-meter').value = cRate.day;
-
+    for (const [period, limit] of [['hour', campaign.maxPerHour], ['day', campaign.maxPerDay]]) {
+        const count = formatNumber.format(cRate[period]);
+        byId('detail-' + period + '-count').textContent = campaign.throttleEnabled
+            ? count + ' / ' + formatNumber.format(limit) : count;
+        const meter = byId('detail-' + period + '-meter');
+        meter.hidden = !campaign.throttleEnabled;
+        meter.max = limit;
+        meter.value = cRate[period];
+    }
     const cReached = [];
     if (cRate.hour >= campaign.maxPerHour) cReached.push('Hourly');
     if (cRate.day >= campaign.maxPerDay) cReached.push('Daily');
-    byId('detail-next-attempt').textContent = cReached.length
+    byId('detail-next-attempt').textContent = !campaign.throttleEnabled
+        ? 'Maximum speed. No hourly or daily limits.'
+        : cReached.length
         ? `${cReached.join(' & ')} cap reached. Next slot opens ${formatDate.format(cRate.nextAttemptAt)}.`
         : `Throttle: ${formatNumber.format(campaign.maxPerHour)}/hr, ${formatNumber.format(campaign.maxPerDay)}/24h.`;
 
@@ -248,7 +278,7 @@ function renderDetail(detail) {
         PAUSED: hasReview ? `${formatNumber.format(campaign.review)} recipient(s) need review.` : 'Sending is paused.',
         COMPLETE: `${formatNumber.format(campaign.accepted)} accepted by SMTP. ${formatNumber.format(campaign.skipped)} skipped.`
     };
-    const canQueue = canEdit && !hasReview && ['DRAFT', 'PAUSED'].includes(campaign.status);
+    const canQueue = canEdit && campaign.pending > 0 && ['DRAFT', 'PAUSED'].includes(campaign.status);
     if (!canEdit) {
         byId('delivery-state').textContent = 'Read-only view.';
     } else if (canQueue && deliverySettings?.allEmailsDisabled) {
@@ -261,7 +291,7 @@ function renderDetail(detail) {
     byId('delivery-options').hidden = !canQueue || !deliverySettings?.smtpConfigured;
     byId('start-now-button').textContent = campaign.status === 'PAUSED' ? 'Resume Now' : 'Start Now';
     byId('pause-button').hidden = !canEdit || campaign.status !== 'QUEUED';
-    byId('review-actions').hidden = !canEdit || !hasReview;
+    byId('review-actions').hidden = !canEdit || !hasReview || campaign.status !== 'PAUSED';
     byId('detail-test-form').hidden = !canEdit || !deliverySettings?.smtpConfigured;
 
     const editBtn = byId('edit-campaign-button');
@@ -305,6 +335,121 @@ function renderDetail(detail) {
     }
 }
 
+const invalidPageSize = 25;
+let validationResult;
+let validationRequest;
+let invalidPage = 0;
+
+function clearValidation() {
+    validationRequest?.abort();
+    validationRequest = null;
+    validationResult = null;
+    invalidPage = 0;
+    byId('validation-results').hidden = true;
+    byId('validation-table').replaceChildren();
+    byId('validate-emails').disabled = false;
+    byId('validate-emails').textContent = 'Validate emails';
+    notice('');
+}
+
+function showInvalidPage(page) {
+    const {invalid, emails} = validationResult;
+    const pages = Math.ceil(invalid.length / invalidPageSize);
+    invalidPage = Math.max(0, Math.min(page, pages - 1));
+    const container = byId('validation-table');
+    byId('validation-pages').hidden = pages < 2;
+    if (!invalid.length) {
+        const message = document.createElement('p');
+        message.className = 'validation-note';
+        message.textContent = emails.length ? 'No invalid emails found.' : 'The CSV contains no recipient rows.';
+        container.replaceChildren(message);
+        return;
+    }
+    const {table, body} = tableWithHeaders(['Row after header', 'Email address']);
+    const first = invalidPage * invalidPageSize;
+    for (const item of invalid.slice(first, first + invalidPageSize)) {
+        const row = body.insertRow();
+        row.insertCell().textContent = item.number;
+        row.insertCell().textContent = item.email || '(blank)';
+    }
+    container.replaceChildren(table);
+    byId('validation-prev').disabled = invalidPage === 0;
+    byId('validation-next').disabled = invalidPage + 1 === pages;
+    byId('validation-range').textContent = `Page ${invalidPage + 1} of ${pages}`;
+}
+
+byId('validation-prev').onclick = () => showInvalidPage(invalidPage - 1);
+byId('validation-next').onclick = () => showInvalidPage(invalidPage + 1);
+byId('validation-file').onchange = clearValidation;
+byId('validation-form').onreset = clearValidation;
+byId('validation-form').onsubmit = async event => {
+    event.preventDefault();
+    clearValidation();
+    const form = event.currentTarget;
+    if (byId('validation-file').files[0].size > 25 * 1024 * 1024) {
+        notice('Choose a CSV file of 25 MB or less.', true);
+        return;
+    }
+    const request = new AbortController();
+    validationRequest = request;
+    const button = byId('validate-emails');
+    button.disabled = true;
+    button.textContent = 'Validating...';
+    try {
+        const result = await api('/email-validation', {
+            method: 'POST', body: new FormData(form), signal: request.signal
+        });
+        if (request.signal.aborted) return;
+        validationResult = result;
+        const {emails, invalid, duplicates} = result;
+        const counts = {total: emails.length + invalid.length + duplicates, valid: emails.length,
+            duplicates, invalid: invalid.length};
+        for (const [name, count] of Object.entries(counts)) {
+            byId('validation-' + name).textContent = formatNumber.format(count);
+        }
+        byId('download-invalid').disabled = !invalid.length;
+        byId('campaign-from-clean').disabled = !emails.length;
+        showInvalidPage(0);
+        byId('validation-results').hidden = false;
+    } catch (error) {
+        if (!request.signal.aborted) notice(error.message, true);
+    } finally {
+        if (validationRequest === request) {
+            validationRequest = null;
+            button.disabled = false;
+            button.textContent = 'Validate emails';
+        }
+    }
+};
+
+function csvField(value) {
+    return /[",\r\n]/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value;
+}
+
+byId('download-invalid').onclick = () => {
+    const lines = validationResult.invalid.map(({number, email}) => {
+        // Prevent spreadsheet applications from executing formulas in uploaded cells.
+        const safe = /^\s*[=+@-]/.test(email) ? "'" + email : email;
+        return number + ',' + csvField(safe);
+    });
+    const blob = new Blob(['row,email\r\n', lines.join('\r\n'), '\r\n'], {type: 'text/csv;charset=utf-8'});
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'invalid-emails.csv';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+
+byId('campaign-from-clean').onclick = () => {
+    const {emails} = validationResult;
+    const transfer = new DataTransfer();
+    const csv = new File(['email\r\n', emails.map(csvField).join('\r\n')],
+        'validated-' + emails.length + '.csv', {type: 'text/csv'});
+    transfer.items.add(csv);
+    byId('campaign-recipients').files = transfer.files;
+    location.hash = '#new';
+};
+
 async function refresh() {
     if (isSessionWarningOpen()) {
         return;
@@ -312,11 +457,13 @@ async function refresh() {
     const hash = location.hash || '#dashboard';
     const match = /^#campaign\/(\d+)$/.exec(hash);
     const composing = hash === '#new';
-    if (composing && !canEdit) {
+    const validating = hash === '#email-validation';
+    if ((composing || validating) && !canEdit) {
         location.hash = '#dashboard';
         return;
     }
     if (activeHash !== hash) {
+        if (activeHash === '#email-validation') byId('validation-form').reset();
         activeHash = hash;
         currentDetail = null;
         cachedDetailId = null;
@@ -329,9 +476,10 @@ async function refresh() {
             byId('compose-max-day').value = deliverySettings.maxPerDay;
         }
         byId('campaign').hidden = true;
-        byId('dashboard').hidden = composing || Boolean(match);
+        byId('dashboard').hidden = composing || validating || Boolean(match);
+        byId('email-validation').hidden = !validating;
         byId('compose').hidden = !composing;
-        for (const [id, current] of [['nav-dashboard', !composing && !match], ['nav-new', composing]]) {
+        for (const [id, current] of [['nav-dashboard', !composing && !validating && !match], ['nav-new', composing], ['nav-validation', validating]]) {
             const link = byId(id);
             if (!link) continue;
             if (current) {
@@ -340,9 +488,11 @@ async function refresh() {
                 link.removeAttribute('aria-current');
             }
         }
-        notice('');
+        const warning = importWarning?.hash === hash ? importWarning.message : '';
+        notice(warning, Boolean(warning));
+        importWarning = undefined;
     }
-    if (requestInProgress || (composing && deliverySettings)) {
+    if (requestInProgress || ((composing || validating) && deliverySettings)) {
         return;
     }
     try {
@@ -363,10 +513,12 @@ async function refresh() {
             const data = await api('/dashboard');
             deliverySettings = data.settings;
             canEdit = data.canEdit !== false;
-            if (composing) {
+            if ((composing || validating) && !canEdit) {
+                location.hash = '#dashboard';
+            } else if (composing) {
                 byId('compose-max-hour').value = deliverySettings.maxPerHour;
                 byId('compose-max-day').value = deliverySettings.maxPerDay;
-            } else if (hash === activeHash) {
+            } else if (!validating && hash === activeHash) {
                 renderDashboard(data);
             }
         }
@@ -500,8 +652,20 @@ byId('campaign-form').addEventListener('submit', async event => {
     requestInProgress = true;
     submit.disabled = true;
     try {
-        const {id} = await api('/campaigns', {method: 'POST', body: new FormData(form)});
+        const body = new FormData(form);
+        for (const [name, value] of Object.entries(deliveryLimits('compose', deliverySettings))) {
+            body.set(name, String(value));
+        }
+        const {id, invalidCount, invalidRows} = await api('/campaigns', {method: 'POST', body});
+        if (invalidCount) {
+            const label = invalidCount > invalidRows.length ? 'First 10 affected rows' : 'Affected rows';
+            importWarning = {
+                hash: `#campaign/${id}`,
+                message: `Draft saved. Skipped ${invalidCount} invalid email row(s). ${label} (excluding header): ${invalidRows.join(', ')}.`
+            };
+        }
         form.reset();
+        syncThrottling('compose');
         byId('compose-preview').hidden = true;
         location.hash = `campaign/${id}`;
     } catch (error) {
@@ -521,6 +685,12 @@ function openStartNowModal() {
     const c = currentDetail.campaign;
     byId('start-now-summary').textContent =
         `Campaign "${c.title}" (${c.subject}) will immediately begin sending to ${formatNumber.format(c.pending)} pending recipient(s).`;
+    if (c.review > 0) {
+        byId('start-now-summary').textContent += ' Recipients needing review will stay on hold.';
+    }
+    if (!c.throttleEnabled) {
+        byId('start-now-summary').textContent += ' Maximum speed is enabled with no hourly or daily limits.';
+    }
     byId('start-now-target').textContent = deliverySettings.overrideEnabled
         ? `Messages will go to the configured test recipients via ${deliverySettings.smtpHost}:${deliverySettings.smtpPort}.`
         : `Live SMTP target: ${deliverySettings.smtpHost}:${deliverySettings.smtpPort} (From: ${deliverySettings.fromEmail}).`;
@@ -588,6 +758,8 @@ function openEditPanel() {
     }
     byId('edit-title').value = c.title;
     byId('edit-subject').value = c.subject;
+    byId('edit-throttle').checked = c.throttleEnabled;
+    syncThrottling('edit');
     byId('edit-max-hour').value = c.maxPerHour;
     byId('edit-max-day').value = c.maxPerDay;
     byId('edit-html').value = cachedDetailHtml || '';
@@ -630,8 +802,7 @@ byId('edit-campaign-form').addEventListener('submit', async event => {
         title: byId('edit-title').value.trim(),
         subject: byId('edit-subject').value.trim(),
         html: byId('edit-html').value,
-        maxPerHour: Number(byId('edit-max-hour').value),
-        maxPerDay: Number(byId('edit-max-day').value)
+        ...deliveryLimits('edit', currentDetail.campaign)
     };
     const saveBtn = byId('edit-save-button');
     requestInProgress = true;

@@ -642,3 +642,34 @@ body {
 .zephon-bar button { border:1px solid #a7bed6; border-radius:.4rem; background:transparent; color:white; padding:.25rem .75rem; }
 #session-warning { border:0; border-radius:.75rem; padding:2rem; }
 #session-warning::backdrop { background:#082c4e88; }
+
+.mm-workspace .throttle-toggle {
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+}
+
+.mm-workspace .throttle-toggle input {
+    width: 1.1rem;
+    height: 1.1rem;
+    accent-color: #09695e;
+}
+
+.mm-workspace .speed-warning {
+    background: #fff3cd;
+    color: #664d03;
+    border-radius: 7px;
+    padding: 10px 14px;
+}
+
+.mm-workspace input[type="number"]:disabled {
+    background: #eef1f3;
+    color: #65737b;
+}
+
+#validation-results { margin-top: 22px; }
+#email-validation .panel-heading { flex-wrap: wrap; gap: 12px; }
+#email-validation .validation-note { margin: 14px 18px; }
+#validation-table td:first-child { width: 9rem; }
+#validation-table td:last-child { overflow-wrap: anywhere; white-space: pre-wrap; }
+#validation-pages { justify-content: flex-end; font-size: .9rem; }

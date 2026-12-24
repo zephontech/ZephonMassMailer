@@ -22,6 +22,7 @@
         <nav aria-label="Campaign navigation">
             <a href="#dashboard" id="nav-dashboard">Dashboard</a>
             <a href="#new" id="nav-new" th:if="${canEdit == null or canEdit}">New campaign</a>
+            <a href="#email-validation" id="nav-validation" th:if="${canEdit == null or canEdit}">Email Validation</a>
         </nav>
     </aside>
 
@@ -69,6 +70,47 @@
             </div>
         </section>
 
+        <section id="email-validation" hidden>
+            <header class="page-heading">
+                <div>
+                    <h1>Email Validation</h1>
+                    <p class="hint">Check address syntax and remove duplicates before creating a campaign.</p>
+                </div>
+            </header>
+            <form class="panel editor" id="validation-form">
+                <label>Recipient CSV<input id="validation-file" name="recipients" type="file" accept=".csv,text/csv" required aria-describedby="validation-hint"></label>
+                <p class="hint" id="validation-hint">Use a UTF-8 CSV with an <code>email</code> column, up to 25 MB. This check does not verify mailbox availability.</p>
+                <div class="actions">
+                    <button type="submit" id="validate-emails" class="button primary">Validate emails</button>
+                    <button type="reset" class="button">Clear</button>
+                </div>
+            </form>
+            <div id="validation-results" hidden>
+                <div class="metrics" role="status">
+                    <div class="metric"><span>CSV rows</span><strong id="validation-total"></strong></div>
+                    <div class="metric"><span>Valid and unique</span><strong id="validation-valid"></strong></div>
+                    <div class="metric"><span>Duplicates removed</span><strong id="validation-duplicates"></strong></div>
+                    <div class="metric"><span>Invalid emails</span><strong id="validation-invalid"></strong></div>
+                </div>
+                <div class="panel">
+                    <header class="panel-heading">
+                        <h2>Invalid emails</h2>
+                        <div class="actions">
+                            <button type="button" id="download-invalid" class="button">Download invalid CSV</button>
+                            <button type="button" id="campaign-from-clean" class="button primary">Create campaign from clean list</button>
+                        </div>
+                    </header>
+                    <p class="hint validation-note">Download invalid addresses before leaving this page. Only valid, unique addresses carry over to the campaign.</p>
+                    <div class="table-scroll" id="validation-table"></div>
+                    <div class="actions validation-note" id="validation-pages">
+                        <button type="button" class="button" id="validation-prev">Previous</button>
+                        <span id="validation-range" role="status"></span>
+                        <button type="button" class="button" id="validation-next">Next</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
         <section id="compose" hidden>
             <header class="page-heading">
                 <h1>New campaign</h1>
@@ -79,11 +121,13 @@
                     <label>Campaign name<input type="text" name="title" maxlength="160" required placeholder="December Zephon notice"></label>
                     <label>Email subject<input type="text" name="subject" maxlength="250" required></label>
                 </div>
+                <label class="throttle-toggle"><input type="checkbox" id="compose-throttle" checked aria-describedby="compose-speed-warning"> Enable delivery throttling</label>
+                <p class="speed-warning" role="status" id="compose-speed-warning" hidden>Maximum speed allows up to five simultaneous deliveries without hourly or daily limits. Check your SMTP relay limits before sending.</p>
                 <div class="fields">
-                    <label>Max emails per hour<input type="number" name="maxPerHour" id="compose-max-hour" min="1" max="1000000" value="600" required></label>
-                    <label>Max emails per 24 hours<input type="number" name="maxPerDay" id="compose-max-day" min="1" max="10000000" value="100" required></label>
+                    <label>Max emails per hour<input type="number" name="maxPerHour" id="compose-max-hour" min="1" max="1000000" value="5000" required></label>
+                    <label>Max emails per 24 hours<input type="number" name="maxPerDay" id="compose-max-day" min="1" max="10000000" value="100000" required></label>
                 </div>
-                <label>Recipient CSV<input type="file" name="recipients" accept=".csv,text/csv" required aria-describedby="csv-hint"></label>
+                <label>Recipient CSV<input id="campaign-recipients" type="file" name="recipients" accept=".csv,text/csv" required aria-describedby="csv-hint"></label>
                 <p class="hint" id="csv-hint">Use an <code>email</code> column. Duplicate addresses are combined.</p>
                 <label>Load an HTML file<input type="file" id="html-upload" accept=".html,.htm,.txt,text/html,text/plain"></label>
                 <label>HTML message<textarea name="html" id="html-input" rows="12" maxlength="2000000" spellcheck="false" required></textarea></label>
@@ -131,6 +175,7 @@
                         <div class="status-box"><span>Needs review</span><strong id="count-review">0</strong></div>
                         <div class="status-box"><span>Skipped</span><strong id="count-skipped">0</strong></div>
                     </div>
+                    <p class="hint" id="skip-breakdown" hidden></p>
                     <div id="review-recipients-panel" hidden>
                         <header class="panel-heading sub-heading">
                             <h2>Recipients needing review</h2>
@@ -156,7 +201,7 @@
                     <div id="delivery-options" class="delivery-options" hidden>
                         <div class="delivery-block">
                             <button class="button warning-primary" type="button" id="start-now-button">Start Now</button>
-                            <p class="hint">Begins sending pending emails immediately under configured rate limits.</p>
+                            <p class="hint">Begins sending pending emails using the selected delivery mode.</p>
                         </div>
                         <div class="delivery-divider"><span>or schedule for later</span></div>
                         <form id="schedule-form">
@@ -193,6 +238,8 @@
                         <label>Campaign name<input type="text" id="edit-title" maxlength="160" required></label>
                         <label>Email subject<input type="text" id="edit-subject" maxlength="250" required></label>
                     </div>
+                    <label class="throttle-toggle"><input type="checkbox" id="edit-throttle" checked aria-describedby="edit-speed-warning"> Enable delivery throttling</label>
+                    <p class="speed-warning" role="status" id="edit-speed-warning" hidden>Maximum speed allows up to five simultaneous deliveries without hourly or daily limits. Check your SMTP relay limits before sending.</p>
                     <div class="fields">
                         <label>Max emails per hour<input type="number" id="edit-max-hour" min="1" max="1000000" required></label>
                         <label>Max emails per 24 hours<input type="number" id="edit-max-day" min="1" max="10000000" required></label>

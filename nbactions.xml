@@ -12,6 +12,9 @@
             <properties>
                 <skipTests>true</skipTests>
             </properties>
+            <activatedProfiles>
+                <activatedProfile>lab</activatedProfile>
+            </activatedProfiles>
         </action>
         <action>
             <actionName>test.single</actionName>

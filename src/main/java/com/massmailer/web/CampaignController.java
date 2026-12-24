@@ -57,27 +57,35 @@ class CampaignController {
 
     @PostMapping("/campaigns")
     @ResponseStatus(HttpStatus.CREATED)
-    Map<String, Long> create(
+    CreateResult create(
             @RequestParam String title,
             @RequestParam String subject,
             @RequestParam String html,
             @RequestParam(required = false) Integer maxPerHour,
             @RequestParam(required = false) Integer maxPerDay,
+            @RequestParam(defaultValue = "true") boolean throttleEnabled,
             @RequestParam MultipartFile recipients) {
         requireEditPermission();
         validateHtml(html);
         int effectiveHour = maxPerHour != null ? maxPerHour : settings.maxPerHour();
         int effectiveDay = maxPerDay != null ? maxPerDay : settings.maxPerDay();
         CampaignStore.validateLimits(effectiveHour, effectiveDay);
+        RecipientImport imported = parseRecipients(recipients);
+        if (imported.emails().isEmpty()) {
+            throw new IllegalArgumentException(imported.invalid().isEmpty() ? "Add at least one recipient to the CSV."
+                    : "No valid recipients found. Invalid email rows: " + imported.invalid().size() + ". Check the email column.");
+        }
         long id = store.create(
                 requiredLine(title, "Campaign name", 160),
                 requiredLine(subject, "Subject", 250),
                 html,
                 effectiveHour,
                 effectiveDay,
-                parseRecipients(recipients),
+                throttleEnabled,
+                imported.emails(), imported.invalid(),
                 access.currentActor());
-        return Map.of("id", id);
+        return new CreateResult(id, imported.invalid().size(),
+                imported.invalid().stream().limit(10).map(CampaignStore.InvalidRow::number).toList());
     }
 
     @PutMapping("/campaigns/{id}")
@@ -95,7 +103,7 @@ class CampaignController {
                 requiredLine(req.subject(), "Subject", 250),
                 req.html(),
                 req.maxPerHour(),
-                req.maxPerDay());
+                req.maxPerDay(), req.throttleEnabled());
     }
 
     @PostMapping("/campaigns/{id}/actions")
@@ -202,7 +210,18 @@ class CampaignController {
         return value.strip();
     }
 
-    private static List<String> parseRecipients(MultipartFile file) {
+    @PostMapping("/email-validation")
+    RecipientImport validateRecipients(@RequestParam MultipartFile recipients) {
+        requireEditPermission();
+        return parseRecipients(recipients);
+    }
+
+    record CreateResult(long id, int invalidCount, List<Long> invalidRows) {}
+    record RecipientImport(List<String> emails, List<CampaignStore.InvalidRow> invalid, int duplicates) {}
+
+    private static RecipientImport parseRecipients(MultipartFile file) {
+        int duplicates = 0;
+        List<CampaignStore.InvalidRow> invalid = new java.util.ArrayList<>();
         Map<String, String> addresses = new LinkedHashMap<>();
         CSVFormat format = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true)
                 .setIgnoreHeaderCase(true).setTrim(true).build();
@@ -223,22 +242,22 @@ class CampaignController {
                     try {
                         DeliverySettings.validateEmail(email);
                     } catch (IllegalArgumentException exception) {
-                        throw new IllegalArgumentException("Invalid address in CSV recipient row " + row.getRecordNumber() + ".");
+                        invalid.add(new CampaignStore.InvalidRow(row.getRecordNumber(), email));
+                        continue;
                     }
-                    addresses.putIfAbsent(email.toLowerCase(Locale.ROOT), email);
+                    if (addresses.putIfAbsent(email.toLowerCase(Locale.ROOT), email) != null) {
+                        duplicates++;
+                    }
                 }
             }
         } catch (IOException | UncheckedIOException | IllegalStateException exception) {
             throw new IllegalArgumentException("Could not read the recipient CSV. Check its format and UTF-8 encoding.");
         }
-        if (addresses.isEmpty()) {
-            throw new IllegalArgumentException("Add at least one recipient to the CSV.");
-        }
-        return List.copyOf(addresses.values());
+        return new RecipientImport(List.copyOf(addresses.values()), invalid, duplicates);
     }
 
     record Action(String action, Long scheduledAt) {}
-    record UpdateCampaignRequest(String title, String subject, String html, Integer maxPerHour, Integer maxPerDay) {}
+    record UpdateCampaignRequest(String title, String subject, String html, Integer maxPerHour, Integer maxPerDay, Boolean throttleEnabled) {}
     record ComposeTestEmailRequest(String to, String subject, String html) {}
     record CampaignTestEmailRequest(String to) {}
     record Dashboard(
